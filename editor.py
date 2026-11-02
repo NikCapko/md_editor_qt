@@ -120,7 +120,7 @@ class MarkdownHighlighter(QSyntaxHighlighter):
     def __init__(self, editor: "CodeEditor"):
         super().__init__(editor.document())
         self.editor = editor
-        self.prev_block_number = -1
+        self._prev_active_block = -1
 
         base_pt = self.editor.font().pointSize() or 11
         self.heading_fmts = {}
@@ -158,6 +158,33 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         ]
         self._theme = "light"
         self._apply_theme_colors()
+
+        # Подключаем сигналы перемещения курсора
+        self.editor.cursorPositionChanged.connect(self._on_cursor_moved)
+        self.editor.selectionChanged.connect(self._on_cursor_moved)
+
+        # Подсветить активный блок при старте
+        self.editor.cursorPositionChanged.emit()
+
+    def _on_cursor_moved(self):
+        """Перерисовываем старый и новый активный блоки."""
+        new_block = self.editor.textCursor().blockNumber()
+
+        if new_block != self._prev_active_block:
+            doc = self.document()
+
+            # Перерисовываем старый активный блок (чтобы убрать выделение)
+            if self._prev_active_block >= 0:
+                old_block = doc.findBlockByNumber(self._prev_active_block)
+                if old_block.isValid():
+                    self.rehighlightBlock(old_block)
+
+            # Перерисовываем новый активный блок (чтобы добавить выделение)
+            new_qblock = doc.findBlockByNumber(new_block)
+            if new_qblock.isValid():
+                self.rehighlightBlock(new_qblock)
+
+            self._prev_active_block = new_block
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
@@ -415,7 +442,6 @@ class CodeEditor(QPlainTextEdit):
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.setFont(font)
 
-        self.cursorPositionChanged.connect(self._on_cursor_changed)
         self.blockCountChanged.connect(self._update_number_bar_width)
         self.updateRequest.connect(self._update_number_bar)
         self._update_number_bar_width()
@@ -456,22 +482,6 @@ class CodeEditor(QPlainTextEdit):
             self.number_bar.update(0, rect.y(), self.number_bar.width(), rect.height())
         if rect.contains(self.viewport().rect()):
             self._update_number_bar_width()
-
-    def _on_cursor_changed(self):
-        cursor = self.textCursor()
-        current_block = cursor.block()
-        current_block_num = current_block.blockNumber()
-
-        # Перерисовывать только при смене блока (а не при каждом движении курсора)
-        if self.highlighter.prev_block_number != current_block_num:
-            if self.highlighter.prev_block_number >= 0:
-                prev_block = self.document().findBlockByNumber(
-                    self.highlighter.prev_block_number
-                )
-                if prev_block.isValid():
-                    self.highlighter.rehighlightBlock(prev_block)
-                    self.highlighter.rehighlightBlock(current_block)
-                    self.highlighter.prev_block_number = current_block_num
 
     def keyPressEvent(self, event):
         mods = event.modifiers()
