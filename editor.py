@@ -121,6 +121,7 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         super().__init__(editor.document())
         self.editor = editor
         self._prev_active_block = -1
+        self._busy = False
 
         base_pt = self.editor.font().pointSize() or 11
         self.heading_fmts = {}
@@ -160,31 +161,47 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         self._apply_theme_colors()
 
         # Подключаем сигналы перемещения курсора
-        self.editor.cursorPositionChanged.connect(self._on_cursor_moved)
-        self.editor.selectionChanged.connect(self._on_cursor_moved)
+        self.editor.cursorPositionChanged.connect(self._schedule_update)
+        self.editor.selectionChanged.connect(self._schedule_update)
+
+        # Таймер для дебаунса — сгруппирует частые вызовы
+        self._update_timer = QTimer()
+        self._update_timer.setSingleShot(True)
+        self._update_timer.timeout.connect(self._on_cursor_moved)
 
         # Подсветить активный блок при старте
         self.editor.cursorPositionChanged.emit()
 
+    def _schedule_update(self):
+        """Откладывает обновление на 10мс для дебаунса."""
+        self._update_timer.start(10)
+
     def _on_cursor_moved(self):
-        """Перерисовываем старый и новый активный блоки."""
-        new_block = self.editor.textCursor().blockNumber()
+        """Перерисовываем старый и новый активные блоки."""
+        if self._busy:
+            return
 
-        if new_block != self._prev_active_block:
-            doc = self.document()
+        self._busy = True
+        try:
+            new_block = self.editor.textCursor().blockNumber()
 
-            # Перерисовываем старый активный блок (чтобы убрать выделение)
-            if self._prev_active_block >= 0:
-                old_block = doc.findBlockByNumber(self._prev_active_block)
-                if old_block.isValid():
-                    self.rehighlightBlock(old_block)
+            if new_block != self._prev_active_block:
+                doc = self.document()
 
-            # Перерисовываем новый активный блок (чтобы добавить выделение)
-            new_qblock = doc.findBlockByNumber(new_block)
-            if new_qblock.isValid():
-                self.rehighlightBlock(new_qblock)
+                # Перерисовываем старый активный блок (чтобы убрать выделение)
+                if self._prev_active_block >= 0:
+                    old_block = doc.findBlockByNumber(self._prev_active_block)
+                    if old_block.isValid():
+                        self.rehighlightBlock(old_block)
 
-            self._prev_active_block = new_block
+                # Перерисовываем новый активный блок (чтобы добавить выделение)
+                new_qblock = doc.findBlockByNumber(new_block)
+                if new_qblock.isValid():
+                    self.rehighlightBlock(new_qblock)
+
+                self._prev_active_block = new_block
+        finally:
+            self._busy = False
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
