@@ -169,12 +169,10 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         self._update_timer.setSingleShot(True)
         self._update_timer.timeout.connect(self._on_cursor_moved)
 
-        # Подсветить активный блок при старте
-        self.editor.cursorPositionChanged.emit()
 
     def _schedule_update(self):
         """Откладывает обновление на 10мс для дебаунса."""
-        self._update_timer.start(10)
+        self._update_timer.start(100)
 
     def _on_cursor_moved(self):
         """Перерисовываем старый и новый активные блоки."""
@@ -1971,6 +1969,14 @@ class MarkdownEditor(QMainWindow):
             self._modified = False
             self.outline.rebuild("")
             self._update_title()
+        # Фокус в редакторе при старте
+        editor = self.editor
+        cursor = editor.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(0, QTextCursor.MoveMode.KeepAnchor)
+        editor.setTextCursor(cursor)
+        editor.centerCursor()
+        editor.setFocus()
 
     def _save_file(self) -> None:
         if not self._file_path:
