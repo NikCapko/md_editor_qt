@@ -13,12 +13,23 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QRect,
+    QSettings,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
     QColor,
     QDesktopServices,
+    QFileOpenEvent,
     QFont,
     QKeySequence,
     QPainter,
@@ -1476,7 +1487,55 @@ class MarkdownEditor(QMainWindow):
             )
         else:
             app.setStyle("Fusion")
-            app.setPalette(app.style().standardPalette())
+            # На macOS в тёмном системном режиме app.style().standardPalette()
+            # возвращает тёмную палитру, поэтому светлую задаём явно.
+            palette = QPalette()
+            palette.setColor(QPalette.ColorRole.Window, QColor(239, 239, 239))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Base, QColor(255, 255, 255))
+            palette.setColor(
+                QPalette.ColorRole.AlternateBase, QColor(247, 247, 247)
+            )
+            palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(255, 255, 220))
+            palette.setColor(QPalette.ColorRole.ToolTipText, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Text, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Button, QColor(239, 239, 239))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Light, QColor(255, 255, 255))
+            palette.setColor(QPalette.ColorRole.Midlight, QColor(201, 201, 201))
+            palette.setColor(QPalette.ColorRole.Dark, QColor(159, 159, 159))
+            palette.setColor(QPalette.ColorRole.Mid, QColor(183, 183, 183))
+            palette.setColor(QPalette.ColorRole.Shadow, QColor(119, 119, 119))
+            palette.setColor(QPalette.ColorRole.BrightText, QColor(255, 0, 0))
+            palette.setColor(QPalette.ColorRole.Link, QColor(0, 0, 255))
+            palette.setColor(QPalette.ColorRole.Highlight, QColor(48, 140, 198))
+            palette.setColor(
+                QPalette.ColorRole.HighlightedText, QColor(255, 255, 255)
+            )
+            palette.setColor(
+                QPalette.ColorRole.PlaceholderText, QColor(128, 128, 128)
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.Text,
+                QColor(184, 184, 184),
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.ButtonText,
+                QColor(184, 184, 184),
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.WindowText,
+                QColor(184, 184, 184),
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.Base,
+                QColor(239, 239, 239),
+            )
+            app.setPalette(palette)
             app.setStyleSheet(
                 """
                 QScrollBar:vertical { background: #f5f5f5; width: 10px; margin: 0 }
@@ -1572,9 +1631,7 @@ class MarkdownEditor(QMainWindow):
                 self._rebuild_recent_menu()
             return
 
-        self._file_path = p
-        self._load_file()
-        self._add_recent_file(str(p))
+        self.open_path(path)
 
     def _clear_recent_files(self) -> None:
         """Очистить список недавних файлов."""
@@ -1952,9 +2009,25 @@ class MarkdownEditor(QMainWindow):
         if not file_path:
             return
 
-        self._file_path = Path(file_path)
+        self.open_path(file_path)
+
+    def open_path(self, file_path: str) -> None:
+        """Открыть файл по пути (из диалога, аргументов или Finder)."""
+        if not file_path:
+            return
+
+        p = Path(file_path)
+        if not p.is_file():
+            QMessageBox.warning(
+                self,
+                "Файл не найден",
+                f"Не удалось открыть файл:\n{file_path}",
+            )
+            return
+
+        self._file_path = p
         self._load_file()
-        self._add_recent_file(file_path)
+        self._add_recent_file(str(p))
 
     def _load_file(self) -> None:
         if self._file_path and self._file_path.exists():
@@ -2114,19 +2187,45 @@ class MarkdownEditor(QMainWindow):
             collapsible.set_status(f"▼ {count}", "#1a73e8")
 
 
+class MDEditorApplication(QApplication):
+    """QApplication, принимающий файлы, открытые через Finder (macOS)."""
+
+    def __init__(self, argv: list[str]):
+        super().__init__(argv)
+        self._window: MarkdownEditor | None = None
+        self._pending_files: list[str] = []
+
+    def set_window(self, window: MarkdownEditor) -> None:
+        self._window = window
+        pending, self._pending_files = self._pending_files, []
+        for path in pending:
+            window.open_path(path)
+
+    def event(self, event: QEvent) -> bool:
+        if isinstance(event, QFileOpenEvent):
+            path = event.file()
+            if path:
+                if self._window is None:
+                    self._pending_files.append(path)
+                else:
+                    self._window.open_path(path)
+            return True
+        return super().event(event)
+
+
 def main():
-    app = QApplication(sys.argv)
+    app = MDEditorApplication(sys.argv)
     app.setStyle("Fusion")
     app.setOrganizationName("MarkdownEditor")
     app.setApplicationName("MarkdownEditor")
     window = MarkdownEditor()
+    app.set_window(window)
     window.show()
 
-    if len(sys.argv) > 1:
-        file_path = sys.argv[1]
-        window._file_path = Path(file_path)
-        window._load_file()
-        window._add_recent_file(file_path)
+    for file_path in sys.argv[1:]:
+        if not file_path.startswith("-"):
+            window.open_path(file_path)
+            break
 
     sys.exit(app.exec())
 

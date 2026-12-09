@@ -23,6 +23,25 @@ pip install -r requirements.txt
 python editor.py [файл.md]
 ```
 
+## Сборка бинарников
+
+Сборка выполняется через PyInstaller под текущую ОС (кросс-компиляция не поддерживается):
+
+```bash
+pip install -r requirements.txt -r requirements-build.txt
+python build.py            # onedir-сборка в dist/
+python build.py --onefile  # один исполняемый файл
+```
+
+Результат:
+- macOS — `dist/MDEditor.app` (иконка `.icns` генерируется из `icon/mdeditor.png`);
+- Windows — `dist/MDEditor/MDEditor.exe`;
+- Linux — `dist/MDEditor/MDEditor`.
+
+Промежуточные файлы попадают в `build/` и `dist/` (в `.gitignore`). Чтобы собрать версии для macOS и Windows, запустите скрипт на соответствующей ОС.
+
+macOS-бандл объявляет типы `.md` / `.markdown`, поэтому файлы можно открывать через Finder → **Открыть в программе** (в том числе в уже запущенное приложение): `MDEditor` появится в списке приложений для Markdown-файлов. Ассоциация работает только у собранного `.app`, а не при запуске `python editor.py`.
+
 ## Горячие клавиши
 
 | Действие                    | Клавиши           |
@@ -53,6 +72,8 @@ python editor.py [файл.md]
 ## Структура файлов
 
 - `editor.py` — основной файл редактора
+- `build.py` — сборка автономного приложения через PyInstaller
+- `icon/mdeditor.png` — иконка приложения (из неё собирается `.icns`)
 - `export_parallel.py` — модуль экспорта в PDF/EPUB
 - `text_corrector.py` — опциональный модуль коррекции текста
 - `*.md` — редактируемые Markdown-файлы
