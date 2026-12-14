@@ -7,6 +7,7 @@ Markdown Editor
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent,
+    QFileSystemWatcher,
     QPoint,
     QRect,
     QSettings,
@@ -1522,6 +1524,16 @@ class MarkdownEditor(QMainWindow):
         self._outline_timer.setInterval(1000)
         self._outline_timer.timeout.connect(self._rebuild_outline)
 
+        # Отслеживание изменений файла на диске другой программой.
+        self._disk_fingerprint: str | None = None
+        self._file_watcher = QFileSystemWatcher(self)
+        self._file_watcher.fileChanged.connect(self._on_watched_path_changed)
+        self._file_watcher.directoryChanged.connect(self._on_watched_path_changed)
+        self._file_check_timer = QTimer(self)
+        self._file_check_timer.setSingleShot(True)
+        self._file_check_timer.setInterval(300)
+        self._file_check_timer.timeout.connect(self._check_external_change)
+
         central = QWidget()
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
@@ -2292,6 +2304,9 @@ class MarkdownEditor(QMainWindow):
             self.editor.document().setModified(False)
             self.outline.rebuild("")
             self._update_title()
+        # Запомнить состояние диска и включить слежение за файлом.
+        self._refresh_disk_fingerprint()
+        self._update_file_watcher()
         # Восстановить позицию курсора/скролла для этого файла.
         self._restore_current_positions()
         # После setPlainText подсветка активной строки могла сброситься.
@@ -2306,6 +2321,9 @@ class MarkdownEditor(QMainWindow):
         try:
             self._file_path.write_text(self.editor.toPlainText(), encoding="utf-8")
             self.editor.document().setModified(False)
+            # Свежий хэш исключает ложное срабатывание на собственное сохранение.
+            self._refresh_disk_fingerprint()
+            self._update_file_watcher()
             self._update_title()
             self.statusBar().showMessage(f"Сохранено: {self._file_path.name}", 2000)
         except Exception as e:
@@ -2323,6 +2341,113 @@ class MarkdownEditor(QMainWindow):
         self._save_file()
         if self._file_path:
             self._save_current_positions()
+
+    # --- Отслеживание внешних изменений файла -------------------------
+
+    def _compute_disk_fingerprint(self) -> str | None:
+        """SHA-256 содержимого файла (None, если файла нет)."""
+        if not self._file_path or not self._file_path.is_file():
+            return None
+        try:
+            return hashlib.sha256(self._file_path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def _refresh_disk_fingerprint(self) -> None:
+        self._disk_fingerprint = self._compute_disk_fingerprint()
+
+    def _update_file_watcher(self) -> None:
+        """Следить за файлом и его каталогом (на случай атомарной замены)."""
+        wanted_file: str | None = None
+        wanted_dir: str | None = None
+        if self._file_path:
+            wanted_dir = str(self._file_path.parent.absolute())
+            if self._file_path.exists():
+                wanted_file = str(self._file_path.absolute())
+
+        for path in self._file_watcher.files():
+            if path != wanted_file:
+                self._file_watcher.removePath(path)
+        if wanted_file and wanted_file not in self._file_watcher.files():
+            self._file_watcher.addPath(wanted_file)
+
+        for path in self._file_watcher.directories():
+            if path != wanted_dir:
+                self._file_watcher.removePath(path)
+        if wanted_dir and wanted_dir not in self._file_watcher.directories():
+            self._file_watcher.addPath(wanted_dir)
+
+    def _on_watched_path_changed(self, path: str) -> None:
+        # События приходят пачками — проверяем с небольшой задержкой.
+        self._file_check_timer.start()
+
+    def _check_external_change(self) -> None:
+        if not self._file_path:
+            return
+
+        current = self._compute_disk_fingerprint()
+        if current is None:
+            if self._disk_fingerprint is not None:
+                self._disk_fingerprint = None
+                name = self._file_path.name
+                self.statusBar().showMessage(f"Файл удалён с диска: {name}", 5000)
+                QMessageBox.warning(
+                    self,
+                    "Файл удалён",
+                    f"Файл «{name}» был удалён или перемещён.\n"
+                    "Текущий текст остался в редакторе — его можно сохранить заново.",
+                )
+            return
+
+        if current == self._disk_fingerprint:
+            # Атомарная замена могла снять файл со слежения — восстановим его.
+            self._update_file_watcher()
+            return
+
+        # Фиксируем новое состояние диска, чтобы не спрашивать повторно.
+        self._disk_fingerprint = current
+        self._update_file_watcher()
+
+        if self.editor.document().isModified():
+            self._prompt_reload_external()
+        else:
+            if self._reload_from_disk():
+                self.statusBar().showMessage(
+                    f"Файл изменён на диске — перечитан: {self._file_path.name}", 4000
+                )
+
+    def _reload_from_disk(self) -> bool:
+        """Перечитать текущий файл; при ошибке показать сообщение."""
+        try:
+            self._load_file()
+            return True
+        except (OSError, UnicodeError) as e:
+            QMessageBox.warning(
+                self,
+                "Не удалось прочитать файл",
+                f"Не удалось перечитать «{self._file_path}»:\n{e}",
+            )
+            return False
+
+    def _prompt_reload_external(self) -> None:
+        name = self._file_path.name if self._file_path else ""
+        box = QMessageBox(self)
+        box.setWindowTitle("Файл изменён на диске")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"Файл «{name}» был изменён другой программой.")
+        box.setInformativeText(
+            "Перезагрузить его с диска?\n"
+            "Несохранённые изменения в редакторе будут потеряны."
+        )
+        reload_btn = box.addButton("Перезагрузить", QMessageBox.ButtonRole.AcceptRole)
+        keep_btn = box.addButton(
+            "Оставить мою версию", QMessageBox.ButtonRole.RejectRole
+        )
+        box.setDefaultButton(keep_btn)
+        box.exec()
+        if box.clickedButton() is reload_btn:
+            if self._reload_from_disk():
+                self.statusBar().showMessage(f"Перечитан с диска: {name}", 3000)
 
     def _bnf_path(self) -> Path | None:
         """document.md → document.bnf"""
@@ -2395,6 +2520,16 @@ class MarkdownEditor(QMainWindow):
         if self.editor.document().isModified():
             title = "• " + title
         self.setWindowTitle(title)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        # На случай пропущенных событий watcher (сетевые ФС, атомарная замена).
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self._file_path
+        ):
+            self._file_check_timer.start()
 
     def closeEvent(self, event) -> None:
         # Сохранить позицию текущего файла перед выходом.
