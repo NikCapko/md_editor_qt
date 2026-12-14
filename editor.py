@@ -1508,7 +1508,6 @@ class MarkdownEditor(QMainWindow):
         self._current_theme = "light"
 
         self._file_path: Path | None = None
-        self._modified = False
         self._restoring_positions = False
 
         # Debounce для сохранения позиции курсора/скролла
@@ -1546,6 +1545,7 @@ class MarkdownEditor(QMainWindow):
         root.addWidget(self.editor, 1)
 
         self.editor.textChanged.connect(self._on_text_changed)
+        self.editor.document().modificationChanged.connect(self._on_document_modified)
         self.editor.cursorPositionChanged.connect(self._update_active_heading)
         self.outline.heading_activated.connect(self._goto_heading)
 
@@ -2113,15 +2113,18 @@ class MarkdownEditor(QMainWindow):
 
         text = self.editor.toPlainText()
         path = self._file_path or Path("document.md")
+        was_modified = self.editor.document().isModified()
         new_text = normalize_text(text, path)
 
         # --- Применяем коррекцию ---
         self.editor.setPlainText(new_text)
+        # setPlainText очищает undo-историю, поэтому «чистое» состояние
+        # восстанавливаем вручную: правки остаются несохранёнными.
+        self.editor.document().setModified(was_modified or new_text != text)
 
         # --- Восстанавливаем курсор и скролл по содержимому блока ---
         self.editor.restore_cursor_state(cursor_state)
 
-        self._modified = True
         self._update_title()
         self.outline.rebuild(new_text)
         self._update_active_heading()
@@ -2225,10 +2228,11 @@ class MarkdownEditor(QMainWindow):
                     )
 
     def _on_text_changed(self) -> None:
-        self._modified = True
-        name = self._file_path.name if self._file_path else "Новый документ"
         # Отложить rebuild оглавления
         self._schedule_outline_rebuild("en")
+        self._update_title()
+
+    def _on_document_modified(self, modified: bool) -> None:
         self._update_title()
 
     def _update_active_heading(self) -> None:
@@ -2278,14 +2282,14 @@ class MarkdownEditor(QMainWindow):
     def _load_file(self) -> None:
         if self._file_path and self._file_path.exists():
             self.editor.setPlainText(self._file_path.read_text(encoding="utf-8"))
-            self._modified = False
+            self.editor.document().setModified(False)
             self.outline.rebuild(self.editor.toPlainText())
             self._update_active_heading()
             self._update_title()
             self.statusBar().showMessage(f"Открыт: {self._file_path.name}", 2000)
         else:
             self.editor.setPlainText("")
-            self._modified = False
+            self.editor.document().setModified(False)
             self.outline.rebuild("")
             self._update_title()
         # Восстановить позицию курсора/скролла для этого файла.
@@ -2301,7 +2305,7 @@ class MarkdownEditor(QMainWindow):
 
         try:
             self._file_path.write_text(self.editor.toPlainText(), encoding="utf-8")
-            self._modified = False
+            self.editor.document().setModified(False)
             self._update_title()
             self.statusBar().showMessage(f"Сохранено: {self._file_path.name}", 2000)
         except Exception as e:
@@ -2388,7 +2392,7 @@ class MarkdownEditor(QMainWindow):
             title = f"{self._file_path.name} — Markdown Editor"
         else:
             title = "Markdown Editor"
-        if self._modified:
+        if self.editor.document().isModified():
             title = "• " + title
         self.setWindowTitle(title)
 
@@ -2396,7 +2400,7 @@ class MarkdownEditor(QMainWindow):
         # Сохранить позицию текущего файла перед выходом.
         self._positions_timer.stop()
         self._save_current_positions()
-        if self._modified:
+        if self.editor.document().isModified():
             reply = QMessageBox.question(
                 self,
                 "Несохранённые изменения",
