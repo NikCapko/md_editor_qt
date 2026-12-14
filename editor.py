@@ -214,6 +214,23 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         finally:
             self._busy = False
 
+    def refresh_active_block(self) -> None:
+        """Принудительно перерисовать активную строку после замены текста.
+
+        После setPlainText форматирование сбрасывается, а номер блока может
+        остаться прежним — тогда обычный обработчик не перерисует строку.
+        """
+        self._update_timer.stop()
+        new_block = self.editor.textCursor().blockNumber()
+        doc = self.document()
+        for number in {self._prev_active_block, new_block}:
+            if number < 0:
+                continue
+            block = doc.findBlockByNumber(number)
+            if block.isValid():
+                self.rehighlightBlock(block)
+        self._prev_active_block = new_block
+
     def set_theme(self, theme: str) -> None:
         self._theme = theme
         self._apply_theme_colors()
@@ -499,6 +516,96 @@ class CodeEditor(QPlainTextEdit):
         self.setFont(font)
         self._update_number_bar_width()
         self.highlighter.set_base_font_size(size)
+
+    def capture_cursor_state(self) -> dict:
+        """Запомнить курсор: позицию, блок, столбец и высоту на экране."""
+        cursor = self.textCursor()
+        block = cursor.block()
+        return {
+            "pos": cursor.position(),
+            "block": block.blockNumber(),
+            "block_text": block.text(),
+            "column": cursor.columnNumber(),
+            "y": self.cursorRect(cursor).top(),
+        }
+
+    def restore_cursor_state(self, state: dict) -> None:
+        """Восстановить курсор по тексту блока и вернуть строку на ту же высоту.
+
+        Позиция в символах после правки текста «съезжает», поэтому надёжнее
+        искать блок по содержимому и восстанавливать столбец внутри него.
+        """
+        if not state:
+            return
+
+        text = str(state.get("block_text", ""))
+        block_num = int(state.get("block", 0) or 0)
+        column = int(state.get("column", 0) or 0)
+
+        doc = self.document()
+        target_block = doc.findBlockByNumber(block_num)
+        if target_block.text() != text and text:
+            # Сначала точное совпадение, затем — без крайних пробелов.
+            target_block = self._find_block_by_text(
+                text, block_num
+            ) or self._find_block_by_text(
+                text.strip(), block_num, strip=True
+            ) or target_block
+
+        if target_block.isValid():
+            column = max(0, min(column, target_block.length() - 1))
+            cursor = QTextCursor(target_block)
+            cursor.setPosition(target_block.position() + column)
+        else:
+            cursor = self.textCursor()
+            pos = int(state.get("pos", 0) or 0)
+            cursor.setPosition(max(0, min(pos, len(self.toPlainText()))))
+
+        self.setTextCursor(cursor)
+
+        if "y" in state:
+            self.scroll_cursor_to_y(cursor, int(state.get("y", 0) or 0))
+
+        # После замены текста подсветка активной строки могла сброситься.
+        self.highlighter.refresh_active_block()
+
+    def _find_block_by_text(self, text: str, near_block: int, strip: bool = False):
+        """Найти блок с указанным текстом, ближайший к near_block."""
+        best = None
+        best_dist = None
+        block = self.document().begin()
+        number = 0
+        while block.isValid():
+            block_text = block.text().strip() if strip else block.text()
+            if block_text == text:
+                dist = abs(number - near_block)
+                if best_dist is None or dist < best_dist:
+                    best = block
+                    best_dist = dist
+            block = block.next()
+            number += 1
+        return best
+
+    def scroll_cursor_to_y(self, cursor, target_y: int) -> None:
+        """Прокрутить так, чтобы строка курсора была на target_y от верха viewport."""
+        line_height = self.cursorRect(cursor).height() or self.fontMetrics().height()
+        if line_height <= 0:
+            return
+        max_y = self.viewport().height() - line_height
+        if max_y > 0:
+            target_y = max(0, min(target_y, max_y))
+        delta = self.cursorRect(cursor).top() - target_y
+        if abs(delta) < 2:
+            return
+        scrollbar = self.verticalScrollBar()
+        # Значение скроллбара QPlainTextEdit измеряется в строках.
+        units = int(round(delta / line_height))
+        if units == 0:
+            units = 1 if delta > 0 else -1
+        new_value = max(
+            scrollbar.minimum(), min(scrollbar.value() + units, scrollbar.maximum())
+        )
+        scrollbar.setValue(new_value)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -959,8 +1066,8 @@ class FindReplaceDialog(QDialog):
             self.status.setStyleSheet("color: #c5221f;")
             return
 
-        # Запоминаем позицию курсора до замены
-        old_pos = editor.textCursor().position()
+        # Запоминаем позицию курсора (блок + столбец + высота на экране)
+        cursor_state = editor.capture_cursor_state()
 
         # Начинаем единый undo-блок
         cursor = editor.textCursor()
@@ -993,12 +1100,8 @@ class FindReplaceDialog(QDialog):
 
         cursor.endEditBlock()
 
-        # Восстанавливаем позицию курсора (с защитой от выхода за границы)
-        new_text = editor.toPlainText()
-        restore_pos = min(old_pos, len(new_text))
-        c = editor.textCursor()
-        c.setPosition(restore_pos)
-        editor.setTextCursor(c)
+        # Восстанавливаем позицию курсора по содержимому блока
+        editor.restore_cursor_state(cursor_state)
 
         self._remember(self.find_edit, self._combo_text(self.find_edit))
         self.status.setText(f"Заменено: {replaced_count}")
@@ -1669,7 +1772,7 @@ class MarkdownEditor(QMainWindow):
             scrollbar = self.editor.verticalScrollBar()
             if "y" in data:
                 # Восстановить строку с курсором на той же высоте экрана.
-                self._scroll_cursor_to_y(self.editor, cursor, int(data["y"] or 0))
+                self.editor.scroll_cursor_to_y(cursor, int(data["y"] or 0))
             else:
                 # Старый формат: только значение скроллбара.
                 scroll = int(data.get("scroll", 0) or 0)
@@ -1678,28 +1781,6 @@ class MarkdownEditor(QMainWindow):
                 )
         finally:
             self._restoring_positions = False
-
-    @staticmethod
-    def _scroll_cursor_to_y(editor: "CodeEditor", cursor, target_y: int) -> None:
-        """Прокрутить так, чтобы строка курсора была на target_y от верха viewport."""
-        line_height = editor.cursorRect(cursor).height() or editor.fontMetrics().height()
-        if line_height <= 0:
-            return
-        max_y = editor.viewport().height() - line_height
-        if max_y > 0:
-            target_y = max(0, min(target_y, max_y))
-        delta = editor.cursorRect(cursor).top() - target_y
-        if abs(delta) < 2:
-            return
-        scrollbar = editor.verticalScrollBar()
-        # Значение скроллбара QPlainTextEdit измеряется в строках.
-        units = int(round(delta / line_height))
-        if units == 0:
-            units = 1 if delta > 0 else -1
-        new_value = max(
-            scrollbar.minimum(), min(scrollbar.value() + units, scrollbar.maximum())
-        )
-        scrollbar.setValue(new_value)
 
     def _forget_file_positions(self, paths) -> None:
         """Удалить сохранённые позиции для указанных путей."""
@@ -2027,13 +2108,8 @@ class MarkdownEditor(QMainWindow):
         # if reply != QMessageBox.StandardButton.Yes:
         #    return
 
-        # --- Сохраняем позицию курсора и скролла ---
-        cursor_pos = self.editor.textCursor().position()
-        scrollbar = self.editor.verticalScrollBar()
-        old_scroll_value = scrollbar.value()
-        old_scroll_max = scrollbar.maximum()
-        # Запоминаем относительную позицию скролла (0.0 ... 1.0)
-        scroll_ratio = old_scroll_value / old_scroll_max if old_scroll_max > 0 else 0.0
+        # --- Сохраняем позицию курсора (блок + столбец + высота на экране) ---
+        cursor_state = self.editor.capture_cursor_state()
 
         text = self.editor.toPlainText()
         path = self._file_path or Path("document.md")
@@ -2042,24 +2118,8 @@ class MarkdownEditor(QMainWindow):
         # --- Применяем коррекцию ---
         self.editor.setPlainText(new_text)
 
-        # --- Восстанавливаем курсор ---
-        new_pos = min(cursor_pos, max(0, len(new_text)))
-        c = self.editor.textCursor()
-        c.setPosition(new_pos)
-        self.editor.setTextCursor(c)
-
-        # --- Восстанавливаем скролл ---
-        new_scroll_max = scrollbar.maximum()
-        if new_scroll_max > 0:
-            # Если текст сильно изменился, используем относительную позицию
-            # Иначе — пытаемся восстановить абсолютное значение
-            if abs(new_scroll_max - old_scroll_max) < old_scroll_max * 0.3:
-                scrollbar.setValue(min(old_scroll_value, new_scroll_max))
-            else:
-                scrollbar.setValue(int(scroll_ratio * new_scroll_max))
-
-        # Центрируем курсор на экране, чтобы пользователь видел контекст
-        self.editor.centerCursor()
+        # --- Восстанавливаем курсор и скролл по содержимому блока ---
+        self.editor.restore_cursor_state(cursor_state)
 
         self._modified = True
         self._update_title()
@@ -2230,6 +2290,8 @@ class MarkdownEditor(QMainWindow):
             self._update_title()
         # Восстановить позицию курсора/скролла для этого файла.
         self._restore_current_positions()
+        # После setPlainText подсветка активной строки могла сброситься.
+        self.editor.highlighter.refresh_active_block()
         self.editor.setFocus()
 
     def _save_file(self) -> None:
