@@ -1406,6 +1406,13 @@ class MarkdownEditor(QMainWindow):
 
         self._file_path: Path | None = None
         self._modified = False
+        self._restoring_positions = False
+
+        # Debounce для сохранения позиции курсора/скролла
+        self._positions_timer = QTimer()
+        self._positions_timer.setSingleShot(True)
+        self._positions_timer.setInterval(500)
+        self._positions_timer.timeout.connect(self._save_current_positions)
 
         # Debounce для оглавлений
         self._outline_timer = QTimer()
@@ -1438,6 +1445,12 @@ class MarkdownEditor(QMainWindow):
         self.editor.textChanged.connect(self._on_text_changed)
         self.editor.cursorPositionChanged.connect(self._update_active_heading)
         self.outline.heading_activated.connect(self._goto_heading)
+
+        # Сохранять позицию курсора/скролла (с debounce)
+        self.editor.cursorPositionChanged.connect(self._schedule_positions_save)
+        self.editor.verticalScrollBar().valueChanged.connect(
+            self._schedule_positions_save
+        )
 
         self._setup_status_bar()
         self._create_menu()
@@ -1579,6 +1592,96 @@ class MarkdownEditor(QMainWindow):
         # Обновляем галочки в меню
         self._update_theme_menu()
 
+    MAX_POSITION_ENTRIES = 200
+    _FILE_POSITIONS_KEY = "file_positions"
+
+    def _load_file_positions(self) -> dict:
+        """Загрузить сохранённые позиции курсора/скролла по путям файлов."""
+        data = QSettings().value(self._FILE_POSITIONS_KEY, {}) or {}
+        return dict(data) if isinstance(data, dict) else {}
+
+    def _save_file_positions(self, positions: dict) -> None:
+        """Сохранить словарь позиций в QSettings."""
+        QSettings().setValue(self._FILE_POSITIONS_KEY, positions)
+
+    def _editor_position(self) -> dict | None:
+        """Текущая позиция редактора для открытого файла."""
+        if not self._file_path:
+            return None
+        try:
+            if not self._file_path.is_file():
+                return None
+        except OSError:
+            return None
+        return {
+            "pos": self.editor.textCursor().position(),
+            "scroll": self.editor.verticalScrollBar().value(),
+        }
+
+    def _schedule_positions_save(self, *_args) -> None:
+        """Запланировать сохранение позиции (debounce)."""
+        if self._restoring_positions:
+            return
+        self._positions_timer.start()
+
+    def _save_current_positions(self) -> None:
+        """Сохранить позицию открытого файла."""
+        if self._restoring_positions:
+            return
+        position = self._editor_position()
+        if position is None:
+            return
+
+        path = str(self._file_path)
+        positions = self._load_file_positions()
+        # Переносим обновлённый путь в конец, чтобы при обрезке
+        # удалялись самые старые записи.
+        positions.pop(path, None)
+        positions[path] = position
+
+        if len(positions) > self.MAX_POSITION_ENTRIES:
+            for old_path in list(positions)[: len(positions) - self.MAX_POSITION_ENTRIES]:
+                positions.pop(old_path, None)
+
+        self._save_file_positions(positions)
+
+    def _restore_current_positions(self) -> None:
+        """Восстановить позицию курсора/скролла для открытого файла."""
+        if not self._file_path:
+            return
+        data = self._load_file_positions().get(str(self._file_path))
+        if not isinstance(data, dict):
+            return
+
+        self._restoring_positions = True
+        try:
+            # Позиция могла выйти за пределы файла после изменений.
+            text_len = len(self.editor.toPlainText())
+            pos = int(data.get("pos", 0) or 0)
+            pos = max(0, min(pos, text_len))
+            cursor = self.editor.textCursor()
+            cursor.setPosition(pos)
+            self.editor.setTextCursor(cursor)
+
+            scrollbar = self.editor.verticalScrollBar()
+            scroll = int(data.get("scroll", 0) or 0)
+            scrollbar.setValue(
+                max(scrollbar.minimum(), min(scroll, scrollbar.maximum()))
+            )
+        finally:
+            self._restoring_positions = False
+
+    def _forget_file_positions(self, paths) -> None:
+        """Удалить сохранённые позиции для указанных путей."""
+        positions = self._load_file_positions()
+        removed = False
+        for path in paths:
+            if path and str(path) in positions:
+                positions.pop(str(path), None)
+                removed = True
+        if removed:
+            self._save_file_positions(positions)
+
     MAX_RECENT_FILES = 10
     _RECENT_FILES_KEY = "recent_files"
 
@@ -1645,6 +1748,7 @@ class MarkdownEditor(QMainWindow):
                 files = self._load_recent_files()
                 files = [f for f in files if f != path]
                 self._save_recent_files(files)
+                self._forget_file_positions([path])
                 self._rebuild_recent_menu()
             return
 
@@ -1653,6 +1757,7 @@ class MarkdownEditor(QMainWindow):
     def _clear_recent_files(self) -> None:
         """Очистить список недавних файлов."""
         self._save_recent_files([])
+        self._save_file_positions({})
         self._rebuild_recent_menu()
 
     def _setup_status_bar(self) -> None:
@@ -2073,6 +2178,9 @@ class MarkdownEditor(QMainWindow):
             )
             return
 
+        # Запомнить позицию текущего файла перед переключением.
+        self._save_current_positions()
+
         self._file_path = p
         self._load_file()
         self._add_recent_file(str(p))
@@ -2090,14 +2198,9 @@ class MarkdownEditor(QMainWindow):
             self._modified = False
             self.outline.rebuild("")
             self._update_title()
-        # Фокус в редакторе при старте
-        editor = self.editor
-        cursor = editor.textCursor()
-        cursor.setPosition(0)
-        cursor.setPosition(0, QTextCursor.MoveMode.KeepAnchor)
-        editor.setTextCursor(cursor)
-        editor.centerCursor()
-        editor.setFocus()
+        # Восстановить позицию курсора/скролла для этого файла.
+        self._restore_current_positions()
+        self.editor.setFocus()
 
     def _save_file(self) -> None:
         if not self._file_path:
@@ -2122,6 +2225,8 @@ class MarkdownEditor(QMainWindow):
             file_path += ".md"
         self._file_path = Path(file_path)
         self._save_file()
+        if self._file_path:
+            self._save_current_positions()
 
     def _bnf_path(self) -> Path | None:
         """document.md → document.bnf"""
@@ -2196,6 +2301,9 @@ class MarkdownEditor(QMainWindow):
         self.setWindowTitle(title)
 
     def closeEvent(self, event) -> None:
+        # Сохранить позицию текущего файла перед выходом.
+        self._positions_timer.stop()
+        self._save_current_positions()
         if self._modified:
             reply = QMessageBox.question(
                 self,
